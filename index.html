@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Typo Gravity</title>
+<style>
+  /* ITC Avant Garde Gothic Demi is a licensed font; Poppins SemiBold/600
+     is the closest free geometric-sans match (circular O, single-story a). */
+  @import url('https://fonts.googleapis.com/css2?family=Poppins:ital,wght@0,500;0,600;1,500;1,600&display=swap');
+
+  :root{
+    --ink:#000;
+    --paper:#fff;
+  }
+  *{margin:0;padding:0;box-sizing:border-box;}
+  html,body{height:100%;overflow:hidden;}
+  body{
+    background:var(--paper);
+    color:var(--ink);
+    font-family:'Poppins',sans-serif;
+    cursor:grab;
+    -webkit-user-select:none;user-select:none;
+    touch-action:none;
+  }
+  body.dragging{cursor:grabbing;}
+
+  #stage{position:fixed;inset:0;}
+
+  /* canvas paints the rotated box stroke + text */
+  canvas{display:block;width:100%;height:100%;}
+
+  .hint{
+    position:fixed;left:50%;bottom:22px;transform:translateX(-50%);
+    font-size:11px;letter-spacing:.28em;text-transform:uppercase;
+    color:#000;opacity:.35;font-family:'Poppins',sans-serif;font-style:italic;
+    pointer-events:none;transition:opacity .6s;
+  }
+  .hint.gone{opacity:0;}
+
+  /* horizon line removed */
+</style>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="c"></canvas>
+  </div>
+  <div class="hint" id="hint">drag to rotate</div>
+
+<script>
+/* ============================================================
+   TYPO GRAVITY
+   - Box rotates with drag (rides w/ inertia).
+   - Text + box stroke rotate together (text is glued to the box).
+   - But text only ever FILLS the portion of the box that sits
+     BELOW the screen horizon (y = viewport center).
+   - As the box turns, the fillable area changes every frame, so
+     line breaking + hyphenation are recomputed live.
+   ============================================================ */
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const hint = document.getElementById('hint');
+
+let W=0,H=0,DPR=1;
+function resize(){
+  DPR = Math.min(window.devicePixelRatio||1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W*DPR; canvas.height = H*DPR;
+  canvas.style.width=W+'px'; canvas.style.height=H+'px';
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  buildBox();
+}
+window.addEventListener('resize',resize);
+
+/* ---- content ---- */
+// tokens: {t:text, it:italic-emphasis}
+const RAW = [
+  ["¶ ",0],["Book",1],[" ¶ ",0],
+  ["<The Oxford Handbook of Media, Technology, and Organization Studies> ",0],
+  ["¶ ",0],["Title",1],[" ¶ ",0],["<Chair> ",0],
+  ["¶ ",0],["Author",1],[" ¶ ",0],["Maria-Laura Toraldo &Jeanne Mengis ",0],
+  ["¶ ",0],["Keyword",1],[" ¶ ",0],
+  ["(chairs), (materiality), (social role), (artistic representation), (eating practices)",0],
+];
+
+/* break raw text into atomic words, carrying italic flag + trailing space */
+function tokenize(){
+  const words=[];
+  for(const [chunk,it] of RAW){
+    // split on spaces but keep the structure simple
+    const parts = chunk.split(/(\s+)/).filter(s=>s.length);
+    for(const p of parts){
+      if(/^\s+$/.test(p)) continue;
+      words.push({w:p, it});
+    }
+  }
+  return words;
+}
+const WORDS = tokenize();
+
+/* ---- box geometry (portrait rectangle, like the screenshot) ---- */
+let box = {cx:0,cy:0,w:0,h:0};
+function buildBox(){
+  const min = Math.min(W,H);
+  box.h = min*0.82;
+  box.w = box.h*0.62;     // portrait
+  box.cx = W/2;
+  box.cy = H/2;
+}
+
+/* ---- rotation state with inertia ---- */
+let angle = 0;          // radians
+let vel   = 0;          // angular velocity
+let dragging=false, lastX=0, lastY=0;
+
+function pointerAngle(x,y){
+  return Math.atan2(y-box.cy, x-box.cx);
+}
+let grabAngle=0, grabRot=0;
+
+/* Persistent per-line animation state, keyed by reading-line index.
+   Each line eases toward its target y; when the box flips and a line's
+   target jumps to the opposite edge, the easing makes it SLIDE there,
+   and a per-line stagger makes them fall one after another. */
+const lineState = {};   // order -> {y, delay}
+
+function down(x,y){
+  dragging=true; vel=0;
+  grabAngle = pointerAngle(x,y);
+  grabRot = angle;
+  document.body.classList.add('dragging');
+  hint.classList.add('gone');
+}
+function move(x,y){
+  if(!dragging) return;
+  const a = pointerAngle(x,y);
+  let na = grabRot + (a-grabAngle);
+  vel = na-angle;
+  angle = na;
+}
+function up(){ dragging=false; document.body.classList.remove('dragging'); }
+
+canvas.addEventListener('mousedown',e=>down(e.clientX,e.clientY));
+window.addEventListener('mousemove',e=>move(e.clientX,e.clientY));
+window.addEventListener('mouseup',up);
+canvas.addEventListener('touchstart',e=>{const t=e.touches[0];down(t.clientX,t.clientY);},{passive:true});
+window.addEventListener('touchmove',e=>{const t=e.touches[0];move(t.clientX,t.clientY);e.preventDefault();},{passive:false});
+window.addEventListener('touchend',up);
+
+/* ============================================================
+   THE CORE: figure out which sub-rectangle of the box lies
+   below the screen horizon, in the box's own coordinate frame.
+
+   We work in the box local frame where origin = box center,
+   x in [-w/2, w/2], y in [-h/2, h/2] (y down = local down).
+   Screen "down" direction, expressed in local coords, is the
+   global down vector (0,1) rotated by -angle.
+
+   A local point P is BELOW the horizon (screen) when its global
+   y > box.cy, i.e. when dot(P, dHat) > 0, where dHat is the
+   global-down unit vector in local coords.
+
+   To lay text in nice horizontal-in-local lines AND respect the
+   horizon, we slice the box into horizontal local bands (rows of
+   text). For each candidate band we keep it only if its lower
+   portion is on the screen-down side, and we clip each line's
+   horizontal extent to the part of that row still below horizon.
+   ============================================================ */
+
+function localDownVec(){
+  // global down (0,1) expressed in box-local coords = rotate by -angle
+  const c=Math.cos(-angle), s=Math.sin(-angle);
+  // (0,1) rotated: x = 0*c - 1*s = -s ; y = 0*s + 1*c = c
+  return {x:-s, y:c};
+}
+
+/* signed "depth below horizon" for a local point (positive = below) */
+function depth(px,py,d){
+  return px*d.x + py*d.y; // distance along screen-down axis from box center
+}
+
+/* For a given local y (a horizontal line in box frame), find the
+   x-range [x0,x1] within [-w/2,w/2] whose points are below the
+   horizon. The boundary is the line depth=0 -> px*d.x+py*d.y=0.
+   Solve for px at fixed py: px = -py*d.y / d.x  (if d.x!=0). */
+function xRangeBelow(py,d,halfW){
+  const lo=-halfW, hi=halfW;
+  if(Math.abs(d.x)<1e-6){
+    // horizon boundary is horizontal in local frame; whole row same side
+    const below = (py*d.y) > 0;
+    return below ? [lo,hi] : null;
+  }
+  const xb = -py*d.y/d.x;                 // x where depth==0
+  // determine which side (sign of d.x tells direction of increasing depth)
+  if(d.x>0){
+    const x0=Math.max(lo,xb);
+    if(x0>=hi) return null;
+    return [x0,hi];
+  }else{
+    const x1=Math.min(hi,xb);
+    if(x1<=lo) return null;
+    return [lo,x1];
+  }
+}
+
+/* hyphenation: break a word so the head fits the remaining width.
+   ALWAYS breaks when possible (down to character level) so the
+   horizon boundary is never crossed. Returns [head+'-', tail] or null. */
+function hyphenate(word, fits){
+  if(word.length<2) return null;
+  // try the longest head that still fits, down to a single char
+  for(let i=word.length-1;i>=1;i--){
+    const head=word.slice(0,i)+'-';
+    if(fits(head)) return [head, word.slice(i)];
+  }
+  return null;
+}
+
+/* ---- text layout + paint ---- */
+const FS = 34;               // font size px
+const LH = FS*1.04;          // tight line height -> dense packing
+function fontFor(it){ return (it?'italic 600 ':'600 ')+FS+"px 'Poppins',sans-serif"; }
+
+function measure(str,it){
+  ctx.font=fontFor(it);
+  return ctx.measureText(str).width;
+}
+
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  const d = localDownVec();
+  const halfW = box.w/2, halfH = box.h/2;
+  const pad = 6;
+
+  ctx.save();
+  ctx.translate(box.cx,box.cy);
+  ctx.rotate(angle);
+
+  /* box stroke (rotates with everything) */
+  ctx.lineWidth=1;
+  ctx.strokeStyle='#000';
+  ctx.strokeRect(-halfW,-halfH,box.w,box.h);
+
+  /* HARD SAFETY: clip all text to the box interior. Combined with
+     per-line width clamping below, text can never escape the box. */
+  ctx.beginPath();
+  ctx.rect(-halfW,-halfH,box.w,box.h);
+  ctx.clip();
+
+  /* Lay text in box-local horizontal rows, anchored to the BOX BOTTOM
+     edge and growing upward, but never crossing the screen horizon.
+     For each row we clip its x-extent to the part still below the
+     horizon, so as the box turns the fillable width changes per row. */
+
+  const space = measure(' ',0);
+
+  // helper: how much horizontal room a given local-y row has,
+  // intersecting (box interior) AND (below screen horizon).
+  function rowRange(y){
+    const inBox=[-(halfW-pad), (halfW-pad)];
+    const bel = xRangeBelow(y, d, halfW-pad);   // below-horizon slice
+    if(!bel) return null;
+    const x0=Math.max(inBox[0],bel[0]);
+    const x1=Math.min(inBox[1],bel[1]);
+    if(x1-x0 < FS*0.6) return null;             // too narrow to be useful
+    return [x0,x1];
+  }
+
+  /* Build the available ROWS (slots) first, from the box's screen-lower
+     edge inward, each with its REAL clipped width. Then pour words into
+     these slots using each slot's actual width — so a line never exceeds
+     the space it's drawn in, and nothing spills past the box edge. */
+  const yTop = -halfH+pad+FS;
+  const yBot =  halfH-pad;
+  let yStart, yStep;
+  if(d.y >= 0){ yStart = yBot; yStep = -LH; }   // local bottom is lower
+  else        { yStart = yTop; yStep =  LH; }    // local top is lower (flipped)
+
+  // gather slots deepest-first (slot[0] = lowest on screen)
+  const slots=[];
+  for(let y=yStart; (yStep<0 ? y>=yTop : y<=yBot); y+=yStep){
+    const rng = rowRange(y);
+    if(rng) slots.push({y, x0:rng[0], x1:rng[1], w:rng[1]-rng[0]});
+  }
+  if(slots.length===0){ ctx.restore(); requestAnimationFrame(draw); return; }
+
+  /* Pour words into slots, BOTTOM-anchored (text sinks to the gravity
+     edge) while reading top->bottom. Row widths vary by position, so we
+     iterate: pick a contiguous block of slots ending at the bottom,
+     pour reading-order words into them top->bottom using each slot's
+     REAL width, and grow the block upward until all words fit. */
+  function pourInto(slotSeq){
+    // slotSeq is top->bottom. Returns {lines} or null if overflow.
+    const Q = WORDS.map(o=>({w:o.w,it:o.it}));
+    let wi=0; const out=[];
+    for(let s=0; s<slotSeq.length; s++){
+      const rowW = slotSeq[s].w;
+      let line=[], used=0;
+      while(wi<Q.length){
+        const tok=Q[wi];
+        const ww=measure(tok.w,tok.it);
+        const need=(line.length?space:0)+ww;
+        if(used+need<=rowW){
+          line.push({w:tok.w,it:tok.it,width:ww}); used+=need; wi++;
+        }else if(line.length===0 || ww>rowW){
+          const lead=line.length?space:0;
+          const gap=rowW-used-lead;
+          const hy=hyphenate(tok.w,(s2)=>measure(s2,tok.it)<=gap);
+          if(hy){ const hw=measure(hy[0],tok.it);
+            line.push({w:hy[0],it:tok.it,width:hw}); Q.splice(wi,1,{w:hy[1],it:tok.it}); }
+          else if(line.length===0){ line.push({w:tok.w,it:tok.it,width:ww}); wi++; }
+          break;
+        }else break;
+      }
+      out.push({items:line, slot:slotSeq[s]});
+      if(wi>=Q.length) break;
+    }
+    if(wi<Q.length) return null;            // didn't fit -> need more rows
+    return out;
+  }
+
+  // slots[] is deepest(screen-bottom)-first — this is what makes text
+  // SINK to the gravity edge (we always use the lowest available rows).
+  // BUT reading order must be glued to the BOX, not the screen: so when
+  // we pour words we order the chosen slots by their BOX-LOCAL y
+  // (top->bottom in the box's own frame). That way reading-line 0 stays
+  // on the box's local-top edge no matter how the box is turned, and on
+  // a 180° flip the top line simply falls to the bottom instead of the
+  // sequence reversing. (readingSort: ascending local y = box top first)
+  const readingSort = (a,b)=> a.y-b.y;
+  let lines=null;
+  for(let k=1;k<=slots.length;k++){
+    const block = slots.slice(0,k).sort(readingSort); // box-local top->bottom
+    const res = pourInto(block);
+    if(res){ lines=res; break; }
+  }
+  if(!lines){
+    // text longer than the whole region: use all rows, clip remainder
+    lines = pourInto(slots.slice().sort(readingSort)) || [];
+    // pourInto returns null when overflow; rebuild ignoring the null guard
+    if(lines.length===0){
+      const block=slots.slice().sort(readingSort);
+      const Q=WORDS.map(o=>({w:o.w,it:o.it})); let wi=0; const out=[];
+      for(const sl of block){ const rowW=sl.w; let line=[],used=0;
+        while(wi<Q.length){const tok=Q[wi];const ww=measure(tok.w,tok.it);
+          const need=(line.length?space:0)+ww;
+          if(used+need<=rowW){line.push({w:tok.w,it:tok.it,width:ww});used+=need;wi++;}
+          else if(line.length===0){line.push({w:tok.w,it:tok.it,width:ww});wi++;break;}
+          else break;}
+        out.push({items:line,slot:sl}); if(wi>=Q.length)break; }
+      lines=out;
+    }
+  }
+  if(lines.length===0){ ctx.restore(); requestAnimationFrame(draw); return; }
+
+  /* Each line knows its slot (y + clipped x-range). order = reading idx. */
+  const placed=[];
+  for(let i=0;i<lines.length;i++){
+    const L=lines[i];
+    placed.push({line:L.items, y:L.slot.y, x0:L.slot.x0, x1:L.slot.x1, order:i});
+  }
+  if(placed.length===0){ ctx.restore(); requestAnimationFrame(draw); return; }
+
+  /* ---- staggered easing: slide lines toward their targets ----
+     Build target y per reading-line, then move the persisted y toward
+     it. On a flip the target leaps to the far edge; easing turns that
+     into a slide, and a stagger (by stacking depth) makes lines fall
+     one after another instead of all at once. */
+  const targetY = {};
+  for(const pl of placed) targetY[pl.order] = pl.y;
+
+  // detect a flip this frame (gravity edge changed) to trigger stagger
+  const flipSide = (d.y>=0) ? 1 : -1;
+  const flipped = (lineState.__side!==undefined && lineState.__side!==flipSide);
+  lineState.__side = flipSide;
+
+  // per-line stagger: on a flip, the TOP line (order 0) starts falling
+  // first, then each lower line follows after a delay -> cascade downward.
+  if(flipped){
+    const ord = placed.map(p=>p.order).sort((a,b)=> a-b); // reading order: top first
+    ord.forEach((o,i)=>{
+      if(!lineState[o]) return;
+      lineState[o].delay = i*0.10;     // top line leads; bigger gap = slower cascade
+    });
+  }
+
+  /* paint lines, JUSTIFIED to fill each row's clipped width (양끝 정렬).
+     Every line except the very last (bottom) reading line is fully
+     justified, so inter-word gaps differ row to row -> rhythm. */
+  ctx.fillStyle='#000';
+  ctx.textBaseline='alphabetic';
+  const lastReadingLine = placed[placed.length-1]; // bottom = end of text
+  for(const pl of placed){
+    const line=pl.line;
+    if(!line || line.length===0) continue;
+
+    // resolve eased y for this reading line
+    const o = pl.order;
+    let st = lineState[o];
+    if(!st){ st = lineState[o] = {y:pl.y, delay:0}; }   // spawn at target
+
+    const dist = Math.abs(pl.y - st.y);
+    if(st.delay>0 && dist>FS){          // waiting to start its fall
+      st.delay -= 1/60;
+    } else {
+      st.delay = 0;
+      if(dist > FS*1.5){
+        // large jump (a flip) -> SLIDE slowly toward target
+        st.y += (pl.y - st.y)*0.07;
+        if(Math.abs(pl.y-st.y)<0.5) st.y=pl.y;
+      } else {
+        // normal continuous reflow -> follow closely (crisp, no lag)
+        st.y += (pl.y - st.y)*0.5;
+        if(Math.abs(pl.y-st.y)<0.3) st.y=pl.y;
+      }
+    }
+    const drawY = st.y;
+
+    const avail = pl.x1 - pl.x0;
+    const isLast = (pl===lastReadingLine);
+    let totalW=0; for(const it of line) totalW+=it.width;
+    const gaps=line.length-1;
+    let gapW;
+    if(gaps>0 && !isLast){
+      gapW=(avail-totalW)/gaps;          // full justify -> variable rhythm
+      gapW=Math.max(gapW, space*0.5);    // don't let words collide
+      gapW=Math.min(gapW, space*6);      // don't drift apart absurdly
+    }else{
+      gapW=space;                        // last line: natural spacing
+    }
+    let x=pl.x0;
+    for(const it of line){
+      ctx.font=fontFor(it.it);
+      ctx.fillText(it.w, x, drawY);
+      x+=it.width+gapW;
+    }
+  }
+
+  ctx.restore();
+
+  /* physics: inertia + gentle settle when not dragging */
+  if(!dragging){
+    angle += vel;
+    vel *= 0.95;
+    if(Math.abs(vel)<1e-5) vel=0;
+  }
+  requestAnimationFrame(draw);
+}
+
+resize();
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>
