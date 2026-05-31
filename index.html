@@ -4,10 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Typo Gravity</title>
+<link rel="stylesheet" href="https://use.typekit.net/hpw4jxx.css">
 <style>
-  /* ITC Avant Garde Gothic Demi is a licensed font; Poppins SemiBold/600
-     is the closest free geometric-sans match (circular O, single-story a). */
-  @import url('https://fonts.googleapis.com/css2?family=Poppins:ital,wght@0,500;0,600;1,500;1,600&display=swap');
 
   :root{
     --ink:#000;
@@ -18,7 +16,7 @@
   body{
     background:var(--paper);
     color:var(--ink);
-    font-family:'Poppins',sans-serif;
+    font-family:'itc-avant-garde-gothic-pro',sans-serif;
     cursor:grab;
     -webkit-user-select:none;user-select:none;
     touch-action:none;
@@ -33,7 +31,7 @@
   .hint{
     position:fixed;left:50%;bottom:22px;transform:translateX(-50%);
     font-size:11px;letter-spacing:.28em;text-transform:uppercase;
-    color:#000;opacity:.35;font-family:'Poppins',sans-serif;font-style:italic;
+    color:#000;opacity:.35;font-family:'itc-avant-garde-gothic-pro',sans-serif;font-style:italic;
     pointer-events:none;transition:opacity .6s;
   }
   .hint.gone{opacity:0;}
@@ -135,8 +133,9 @@ function down(x,y){
 function move(x,y){
   if(!dragging) return;
   const a = pointerAngle(x,y);
-  let na = grabRot + (a-grabAngle);
-  vel = na-angle;
+  const DRAG = 0.45;                 // <1 = less sensitive drag
+  let na = grabRot + (a-grabAngle)*DRAG;
+  vel = (na-angle)*0.6;              // carry less momentum into the throw
   angle = na;
 }
 function up(){ dragging=false; document.body.classList.remove('dragging'); }
@@ -220,7 +219,7 @@ function hyphenate(word, fits){
 /* ---- text layout + paint ---- */
 const FS = 34;               // font size px
 const LH = FS*1.04;          // tight line height -> dense packing
-function fontFor(it){ return (it?'italic 600 ':'600 ')+FS+"px 'Poppins',sans-serif"; }
+function fontFor(it){ return (it?'italic 600 ':'600 ')+FS+"px 'itc-avant-garde-gothic-pro',sans-serif"; }
 
 function measure(str,it){
   ctx.font=fontFor(it);
@@ -381,7 +380,7 @@ function draw(){
     const ord = placed.map(p=>p.order).sort((a,b)=> a-b); // reading order: top first
     ord.forEach((o,i)=>{
       if(!lineState[o]) return;
-      lineState[o].delay = i*0.10;     // top line leads; bigger gap = slower cascade
+      lineState[o].delay = i*0.04;     // top line leads; bigger gap = slower cascade
     });
   }
 
@@ -406,8 +405,8 @@ function draw(){
     } else {
       st.delay = 0;
       if(dist > FS*1.5){
-        // large jump (a flip) -> SLIDE slowly toward target
-        st.y += (pl.y - st.y)*0.07;
+        // large jump (a flip) -> SLIDE toward target (snappier)
+        st.y += (pl.y - st.y)*0.22;
         if(Math.abs(pl.y-st.y)<0.5) st.y=pl.y;
       } else {
         // normal continuous reflow -> follow closely (crisp, no lag)
@@ -442,7 +441,7 @@ function draw(){
   /* physics: inertia + gentle settle when not dragging */
   if(!dragging){
     angle += vel;
-    vel *= 0.95;
+    vel *= 0.92;
     if(Math.abs(vel)<1e-5) vel=0;
   }
   requestAnimationFrame(draw);
